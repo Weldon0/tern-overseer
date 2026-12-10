@@ -53,13 +53,19 @@ local function git(path, args, done)
 	run(argv, done)
 end
 
+local exec_cache = {}
 local function find_executable(name)
+	local cached = exec_cache[name]
+	if cached ~= nil then
+		return if cached == false then nil else cached
+	end
 	-- Match executable-name lookup without invoking the user's shell or its hooks.
 	local path = tern.getenv("PATH") or ""
 	for directory in string.gmatch(path .. ":", "(.-):") do
 		if string.sub(directory, 1, 1) == "/" then
 			local candidate = directory .. "/" .. name
 			if tern.fs.exists(candidate) then
+				exec_cache[name] = candidate
 				return candidate
 			end
 		end
@@ -70,6 +76,7 @@ local function find_executable(name)
 		home .. "/.bun/bin/" .. name, home .. "/.local/bin/" .. name,
 	}) do
 		if tern.fs.exists(candidate) then
+			exec_cache[name] = candidate
 			return candidate
 		end
 	end

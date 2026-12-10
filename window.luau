@@ -10,27 +10,86 @@ local update = require("./update")
 local windows = require("./windows")
 local awake = require("./awake")
 
+
+local CFG = {
+	NOTICE_KEEP_S = 6,
+	LOST_MS = 30000,
+	SNAPSHOT_MS = 100,
+	AGENT_RECONCILE_MS = 30000,
+	SLOW_DRAW_MS = 35,
+	PR_REFRESH_MS = 120000,
+	LINKS_REFRESH_MS = 180000,
+	MAX_CONCURRENT_LIST = 2,
+	REFRESH_OPEN_MS = 45000,
+	REFRESH_HIDDEN_MS = 60000,
+	AWAKE_SYNC_MS = 5000,
+	LISTING_SPACING = 20,
+	LISTING_SPACING_MAX_MS = 120000,
+	LISTING_STALE_MS = 180000,
+	SPIN_MIN_MS = 800,
+	DEFAULT_SHARE = 0.3,
+	SETTINGS_BLOCK = "overseer.settings",
+	PAGE_BLOCK = "overseer.new-worktree",
+	RAILS_RATE_S = 60,
+	RAILS_QUEUE_MAX = 8,
+	RAILS_ATTEMPTS = 3,
+	RAILS_PR_WAIT_S = 15 * 60,
+	MAIL_MAX_BYTES = 16384,
+	CREATE_QUIET_S = 60,
+	LOG_SHOWN = 200,
+	TICK_DRAW_MS = 10000,
+	TICK_MS = 2000,
+	TICK_GAP_S = 60,
+	WAKE_S = 5,
+	WAKE_LINES = 720,
+}
+
+local ST = {
+	probing = {},
+	dead = {},
+	watchers = {},
+	rendered = {},
+	lastRefresh = -15000,
+	lastAwakeSync = -CFG.AWAKE_SYNC_MS,
+	spinning = nil,
+	linearDefault = nil,
+	pausedUntil = {},
+	removalChecks = {},
+	snapshots = setmetatable({}, { __mode = "k" }),
+	agentStates = {},
+	agentCwds = {},
+	agentsListedAt = -CFG.AGENT_RECONCILE_MS,
+	slotPane = nil,
+	slowDrawLogged = -60000,
+	drawQueued = false,
+	drawnIn = setmetatable({}, { __mode = "k" }),
+	wantPanel = tern.kv.get("panel-open") == true,
+	panelTab = nil,
+	noticeCount = 0,
+	removedProjects = {},
+	pageReturn = {},
+	picking = false,
+	followQueued = false,
+	followDraws = false,
+	lastTickDraw = -CFG.TICK_DRAW_MS,
+	lastTickAt = os.time(),
+	settingsRev = tern.kv.get("settings-rev"),
+	unloading = false,
+}
 local cache = {}
 -- Helper liveness probes: job id -> true while `kill -0` runs; dead[id] once it failed.
-local probing, dead = {}, {}
 -- Running jobs' receipt watchers: job id -> { child } (see watchJob).
-local watchers = {}
-local rendered = {}
 local collapsed = {}
 -- Parent worktrees whose sub-worktrees are folded away: path -> true. In memory, like `collapsed`.
 local folded = {}
 local confirmation
 -- The toast with a button the panel is showing (see notify): { n, at, text, sub, tone, action, label }.
 local notice
-local NOTICE_KEEP_S = 6
 local problem
-local lastRefresh = -15000
 -- When ↻ started spinning for an explicit refresh (tern.now() ms), or nil.
-local spinning = nil
 local sequence = 0
 -- The Linear CLI's workspace, for projects without one of their own: nil until
 -- looked up, false when unavailable (↻ tries again).
-local linearDefault
 -- Defined with the coordination rails; refreshes call them.
 local railsAfterListing, railsAfterLinks, railsAfterPullRequests, railsAfterSwitch
 -- Defined with the jobs; launching one starts its watcher.
@@ -40,9 +99,8 @@ local watchJob
 -- out a pause (5 s, doubling on repeats to 5 min), so while one lasts, clicks,
 -- commands, follows and the draws they ask for run in the callback at hand
 -- instead of a timer (see userAction, redraw and followFrom).
-local pausedUntil = {}
 local function timerPaused()
-	return tern.now() < (pausedUntil.timer or 0)
+	return tern.now() < (ST.pausedUntil.timer or 0)
 end
 
 -- Work still waiting on a process result (a listing, a PR lookup, ↻'s spin) is
@@ -50,9 +108,8 @@ end
 -- its mark, so a mark this much older than the start, or than the process
 -- hook's last pause, is lost and the work may start again. While the process
 -- hook is paused, results wait for it, so nothing counts as lost.
-local LOST_MS = 30000
 local function lost(since)
-	return tern.now() - math.max(since, pausedUntil.process or 0) > LOST_MS
+	return tern.now() - math.max(since, ST.pausedUntil.process or 0) > CFG.LOST_MS
 end
 
 local function records(key)
@@ -133,7 +190,6 @@ end
 
 -- Deletions being checked before they start or before their changes are
 -- shown: path -> request. In memory only; a reload just drops the check.
-local removalChecks = {}
 
 -- Creations' progress, read from their setup tab (see trackCreations): job
 -- id -> { step, asking, needsYou, quiet, changedAt, ... }. In memory only.
@@ -190,8 +246,6 @@ local AGENT_RANK = { waiting = 4, failed = 3, done = 2, working = 1 }
 -- fetches each list once. A callback gets a fresh `cx`, so keying by it
 -- scopes the snapshot to one; the age limit keeps it honest should a `cx`
 -- ever be reused.
-local SNAPSHOT_MS = 100
-local snapshots = setmetatable({}, { __mode = "k" })
 
 -- Agents' states. cx.agents:list() takes 7 to 20 ms (measured in 2.4.3; it
 -- also returns every agent's last reply), while the pane list takes 0.1 ms and already says which
@@ -199,37 +253,33 @@ local snapshots = setmetatable({}, { __mode = "k" })
 -- the full list is only read for agents no event has covered yet (those open
 -- before this load) and every AGENT_RECONCILE_MS, in case an event was missed.
 -- A pane the full list didn't report is recorded as false.
-local AGENT_RECONCILE_MS = 30000
-local agentStates = {}
-local agentCwds = {}
-local agentsListedAt = -AGENT_RECONCILE_MS
 
 -- Reads the full agent list. The tick does it every AGENT_RECONCILE_MS in a
 -- callback of its own, not in a draw: with a draw's own work it came close
 -- to the 50 ms budget.
 local function listAgents(cx, panes)
-	agentStates, agentCwds = {}, {}
+	ST.agentStates, ST.agentCwds = {}, {}
 	for _, pane in panes do
-		if pane.kind == "agent" then agentStates[pane.pane] = false end
+		if pane.kind == "agent" then ST.agentStates[pane.pane] = false end
 	end
 	for _, agent in cx.agents:list() do
-		agentStates[agent.pane], agentCwds[agent.pane] = agent.state, agent.cwd
+		ST.agentStates[agent.pane], ST.agentCwds[agent.pane] = agent.state, agent.cwd
 	end
-	agentsListedAt = tern.now()
+	ST.agentsListedAt = tern.now()
 end
 
 local function agentBlocks(cx, panes)
 	for _, pane in panes do
-		if pane.kind == "agent" and agentStates[pane.pane] == nil then
+		if pane.kind == "agent" and ST.agentStates[pane.pane] == nil then
 			listAgents(cx, panes)
 			break
 		end
 	end
 	local list = {}
 	for _, pane in panes do
-		local state = pane.kind == "agent" and agentStates[pane.pane]
+		local state = pane.kind == "agent" and ST.agentStates[pane.pane]
 		if state then
-			local cwd = if pane.cwd and pane.cwd ~= "" then pane.cwd else agentCwds[pane.pane]
+			local cwd = if pane.cwd and pane.cwd ~= "" then pane.cwd else ST.agentCwds[pane.pane]
 			table.insert(list, { pane = pane.pane, state = state, cwd = cwd })
 		end
 	end
@@ -237,11 +287,11 @@ local function agentBlocks(cx, panes)
 end
 
 local function snapshot(cx)
-	local found = snapshots[cx]
-	if not found or tern.now() - found.at > SNAPSHOT_MS then
+	local found = ST.snapshots[cx]
+	if not found or tern.now() - found.at > CFG.SNAPSHOT_MS then
 		local panes = cx.session:panes()
 		found = { panes = panes, tabs = cx.session:tabs(), agents = agentBlocks(cx, panes), at = tern.now() }
-		snapshots[cx] = found
+		ST.snapshots[cx] = found
 	end
 	return found
 end
@@ -343,7 +393,7 @@ end
 
 -- The worktree's Linear ticket and its link, in the project's workspace or the CLI's.
 local function ticketFor(project, worktree)
-	local workspace = project.linear or linearDefault
+	local workspace = project.linear or ST.linearDefault
 	local id = workspace and not worktree.is_main and ticketOf(worktree.branch)
 	if not id then return nil end
 	return { id = id, url = "https://linear.app/" .. workspace .. "/issue/" .. id }
@@ -474,11 +524,15 @@ local function model(cx)
 	-- Ice Box off: parked worktrees show in place; their marks stay for turning it back on.
 	local icebox = if iceboxOn then records("icebox") else {}
 	local showIcebox = tern.kv.get("show-icebox") ~= false
+	local anyCoord = false
+	for _, entry in cache do
+		if entry.coordination == true then anyCoord = true; break end
+	end
 	local activity = agentActivity(cx)
 	local tabs = tabRows(cx, activity)
 	local agents = worktreeAgents(cx)
-	local others = windows.others(cx)
-	local rails = railsState()
+	local others = if anyCoord then windows.others(cx) else { count = {}, panes = {} }
+	local rails = if anyCoord then railsState() else { queue = {}, unread = {}, sentAt = {}, checkin = {}, told = {} }
 	local seen = false
 	-- Creations in progress, by project and branch, and the parents of sub-worktrees among them.
 	local creating, creatingParents = {}, {}
@@ -500,12 +554,12 @@ local function model(cx)
 	local newer = update.available()
 	local result = {
 		projects = {}, collapsed = collapsed, confirmation = confirmation,
-		showIcebox = showIcebox, iceboxEnabled = iceboxOn, refreshing = spinning ~= nil,
+		showIcebox = showIcebox, iceboxEnabled = iceboxOn, refreshing = ST.spinning ~= nil,
 		awake = awake.state(), deleteBranches = prefs.deleteBranches,
 		-- A newer Overseer this copy can update to: the header's Update button.
 		update = if newer then { latest = newer, installed = update.installed } else nil,
 		-- Kept a little past the toast's own 5.2 s, then dropped from the view.
-		notice = if notice and os.time() - notice.at < NOTICE_KEEP_S then notice else nil,
+		notice = if notice and os.time() - notice.at < CFG.NOTICE_KEEP_S then notice else nil,
 	}
 	local current = cx.sessions:current()
 	for _, project in projects() do
@@ -530,7 +584,7 @@ local function model(cx)
 			end
 			local item = table.clone(worktree)
 			item.deleting = removing(worktree.path, jobs)
-			item.checking = removalChecks[worktree.path] ~= nil
+			item.checking = ST.removalChecks[worktree.path] ~= nil
 			item.displayName = names[project.id] and names[project.id][worktree.path]
 			item.pr = not worktree.is_main and worktree.branch and entry.prs and entry.prs[worktree.branch] or nil
 			item.ticket = ticketFor(project, worktree)
@@ -679,12 +733,11 @@ end
 -- (or an older, per-session version) left open and closes any extra, so a
 -- window never shows two. Overseer 2's forms took the panel's place; any a
 -- restart brought back are closed.
-local slotPane = nil
 local function slot(cx)
-	if slotPane and cx.session:pane(slotPane) then
-		return slotPane
+	if ST.slotPane and cx.session:pane(ST.slotPane) then
+		return ST.slotPane
 	end
-	slotPane = nil
+	ST.slotPane = nil
 	local found = {}
 	for _, pane in cx.session:panes() do
 		if pane.block == "overseer.form" then cx.layout:close(pane.pane) end
@@ -692,20 +745,18 @@ local function slot(cx)
 	for _, canvas in cx.canvas:list() do
 		if isNavigator(canvas) and cx.session:pane(canvas.pane) then table.insert(found, canvas.pane) end
 	end
-	slotPane = found[1]
+	ST.slotPane = found[1]
 	for _, pane in found do
-		if pane ~= slotPane then
+		if pane ~= ST.slotPane then
 			cx.layout:close(pane)
-			rendered[pane] = nil
+			ST.rendered[pane] = nil
 		end
 	end
-	return slotPane
+	return ST.slotPane
 end
 
 -- Slow draws trip Tern's budget and pause every timer (see budget.luau), so
 -- one that comes close says where its time went, at most once a minute.
-local SLOW_DRAW_MS = 35
-local slowDrawLogged = -60000
 
 local function draw(cx)
 	local started = tern.now()
@@ -716,15 +767,15 @@ local function draw(cx)
 	local encodeStart = tern.now()
 	local signature = tern.json.encode(data)
 	local renderStart, setStart = tern.now(), nil
-	if rendered[pane] ~= signature then
+	if ST.rendered[pane] ~= signature then
 		local tree = view.render(data)
 		setStart = tern.now()
 		pcall(function() cx.canvas:set(pane, { view = tree }) end)
-		rendered[pane] = signature
+		ST.rendered[pane] = signature
 	end
 	local finished = tern.now()
-	if finished - started >= SLOW_DRAW_MS and finished - slowDrawLogged >= 60000 then
-		slowDrawLogged = finished
+	if finished - started >= CFG.SLOW_DRAW_MS and finished - ST.slowDrawLogged >= 60000 then
+		ST.slowDrawLogged = finished
 		tern.log.warn(string.format(
 			"Overseer: slow draw %.0f ms (slot %.0f, model %.0f, encode %.0f, render %.0f, canvas %.0f; %d bytes)",
 			finished - started, modelStart - started, encodeStart - modelStart, renderStart - encodeStart,
@@ -756,18 +807,16 @@ end
 -- Asks for a draw soon, in a callback of its own; requests made before the
 -- draw runs share it. While the timer hook is paused, the first request in a
 -- callback draws at once; later ones wait for the queued draw.
-local drawQueued = false
-local drawnIn = setmetatable({}, { __mode = "k" })
 local function redraw(cx)
-	if cx and timerPaused() and not drawnIn[cx] then
-		drawnIn[cx] = true
+	if cx and timerPaused() and not ST.drawnIn[cx] then
+		ST.drawnIn[cx] = true
 		local ok, err = pcall(draw, cx)
 		if not ok and problem ~= tostring(err) then report(cx, err) end
 	end
-	if drawQueued then return end
-	drawQueued = true
+	if ST.drawQueued then return end
+	ST.drawQueued = true
 	budget.later("draw", 0, function(nextCx)
-		drawQueued = false
+		ST.drawQueued = false
 		if not nextCx then return end
 		local ok, err = pcall(draw, nextCx)
 		if not ok and problem ~= tostring(err) then report(nextCx, err) end
@@ -796,7 +845,6 @@ local function release(entry, key, mark)
 	if entry[key] == mark then entry[key] = nil end
 end
 
-local PR_REFRESH_MS = 120000
 
 -- A refresh step's failures go in the operation log when they start or change,
 -- and so does the step working again; repeats of the same error don't.
@@ -823,9 +871,13 @@ local function refreshPullRequests(project, entry)
 	for _, tree in entry.worktrees do
 		if tree.branch and not tree.is_main then table.insert(branches, tree.branch) end
 	end
+	if #branches == 0 then
+		entry.prs, entry.prKey, entry.prAt = {}, "", tern.now()
+		return
+	end
 	table.sort(branches)
 	local key = table.concat(branches, "\0")
-	if key == entry.prKey and entry.prAt and tern.now() - entry.prAt < PR_REFRESH_MS then return end
+	if key == entry.prKey and entry.prAt and tern.now() - entry.prAt < CFG.PR_REFRESH_MS then return end
 	local mark = claim(entry, "prLoading", project, "GitHub PR lookup")
 	if not mark then return end
 	wt.pull_requests(project, branches, function(found, err, cx)
@@ -833,7 +885,7 @@ local function refreshPullRequests(project, entry)
 		entry.prAt = tern.now()
 		if found then entry.prs, entry.prKey = found, key end
 		track(project, entry, "GitHub PR lookup", found ~= nil, err)
-		if cx then redraw(cx) end
+		if cx and (collapsed[project.id] == true or found ~= nil) then redraw(cx) end
 		if found and cx then railsAfterPullRequests(cx, project, entry) end
 	end)
 end
@@ -842,6 +894,7 @@ end
 -- and whether agent coordination is on, read beside each listing. A failed
 -- read keeps the last values, so rows don't jump out of their parents.
 local function refreshLinks(project, entry)
+	if entry.linksAt and tern.now() - entry.linksAt < CFG.LINKS_REFRESH_MS then return end
 	local mark = claim(entry, "linksLoading", project, "Sub-worktree links")
 	if not mark then return end
 	wt.links(project, function(found, err, cx)
@@ -849,10 +902,11 @@ local function refreshLinks(project, entry)
 		track(project, entry, "Sub-worktree links", found ~= nil, err)
 		wt.coordination(project, function(on, switchErr, nextCx)
 			release(entry, "linksLoading", mark)
+			entry.linksAt = tern.now()
 			if on ~= nil then entry.coordination = on end
 			track(project, entry, "Agent coordination setting", on ~= nil, switchErr)
 			if nextCx then
-				redraw(nextCx)
+				if collapsed[project.id] == true or on == true then redraw(nextCx) end
 				if on ~= nil then railsAfterSwitch(nextCx, project, entry) end
 				if found then railsAfterLinks(nextCx, project, entry) end
 			end
@@ -861,11 +915,11 @@ local function refreshLinks(project, entry)
 end
 
 local function inferLinear()
-	if linearDefault ~= nil then return end
-	linearDefault = false
+	if ST.linearDefault ~= nil then return end
+	ST.linearDefault = false
 	wt.linear_workspace(function(slug, err, cx)
 		if slug then
-			linearDefault = slug
+			ST.linearDefault = slug
 			if cx then redraw(cx) end
 		else
 			tern.log.info("Linear ticket links need a workspace: " .. tostring(err))
@@ -932,19 +986,24 @@ end
 -- Periodic refreshes wait at least this many times the slowest last listing,
 -- up to LISTING_SPACING_MAX_MS: `wt list` in a large repository costs seconds
 -- of CPU, which slows every other program, Tern included.
-local LISTING_SPACING = 20
-local LISTING_SPACING_MAX_MS = 120000
 local function listingCost()
 	local slowest = 0
 	for _, entry in cache do slowest = math.max(slowest, entry.listMs or 0) end
-	return math.min(slowest * LISTING_SPACING, LISTING_SPACING_MAX_MS)
+	return math.min(slowest * CFG.LISTING_SPACING, CFG.LISTING_SPACING_MAX_MS)
 end
 
 -- `done` runs once every worktree listing this call started has finished.
+-- Runs at most CFG.MAX_CONCURRENT_LIST `wt list` processes at once, prioritizing
+-- expanded projects and those with open sessions so many repos never spike CPU.
 local function refresh(cx, done)
-	lastRefresh = tern.now()
+	ST.lastRefresh = tern.now()
 	inferLinear()
-	local pending = 0
+	local bindings = records("sessions")
+	local boundProjects = {}
+	for _, binding in bindings do
+		if binding.project then boundProjects[binding.project] = true end
+	end
+	local queue = {}
 	for _, project in projects() do
 		local entry = cache[project.id]
 		if not entry then
@@ -953,10 +1012,27 @@ local function refresh(cx, done)
 		end
 		local mark = claim(entry, "loading", project, "wt list")
 		if mark then
-			pending += 1
+			local priority = if collapsed[project.id] == true or boundProjects[project.id] then 1 else 2
+			table.insert(queue, { project = project, entry = entry, mark = mark, priority = priority })
+		end
+	end
+	if #queue == 0 then
+		if done then done(cx) end
+		redraw(cx)
+		return
+	end
+	table.sort(queue, function(a, b) return a.priority < b.priority end)
+	local pending, cursor, active = #queue, 1, 0
+	local function pump()
+		while active < CFG.MAX_CONCURRENT_LIST and cursor <= #queue do
+			local item = queue[cursor]
+			cursor += 1
+			active += 1
+			local project, entry, mark = item.project, item.entry, item.mark
 			refreshLinks(project, entry)
 			local started = tern.now()
 			wt.list(project, function(worktrees, err, nextCx)
+				active -= 1
 				release(entry, "loading", mark)
 				entry.error, entry.listMs = err, tern.now() - started
 				track(project, entry, "Worktree listing", worktrees ~= nil, err)
@@ -975,30 +1051,30 @@ local function refresh(cx, done)
 					railsAfterListing(nextCx, project, entry, previous)
 				end
 				pending -= 1
+				pump()
 				if pending == 0 and done and nextCx then done(nextCx) end
-				if nextCx then redraw(nextCx) end
+				if nextCx and (pending == 0 or item.priority == 1) then redraw(nextCx) end
 				if worktrees then refreshPullRequests(project, entry) end
 			end)
 		end
 	end
-	if pending == 0 and done then done(cx) end
+	pump()
 	redraw(cx)
 end
 
 -- A project without a worktree listing for this long goes in the operation
 -- log once, with where its refresh is stuck; its next listing logs `fresh`.
 -- An open panel lists every 15 s to 2 min (listingCost), so this is a stall.
-local LISTING_STALE_MS = 180000
 local function watchListings()
 	local now = tern.now()
 	for id, entry in cache do
 		local last = entry.listedAt or entry.since or now
-		if not entry.staleSince and now - last > LISTING_STALE_MS then
+		if not entry.staleSince and now - last > CFG.LISTING_STALE_MS then
 			entry.staleSince = last
 			local failing = entry.failing and entry.failing["Worktree listing"]
 			local state = if entry.loading then string.format("wt list started %.0f s ago and hasn't answered", (now - entry.loading) / 1000)
 				elseif failing then "failing: " .. failing.err
-				else string.format("none started; the last refresh began %.0f s ago", (now - lastRefresh) / 1000)
+				else string.format("none started; the last refresh began %.0f s ago", (now - ST.lastRefresh) / 1000)
 			local project = projectById(id)
 			oplog.write("warn", { op = "refresh", event = "stale", project = if project then project.name else id,
 				detail = string.format("no worktree listing for %.0f s; %s", (now - last) / 1000, state) })
@@ -1008,36 +1084,32 @@ end
 
 -- ↻ spins from an explicit refresh until its worktree listings finish, and
 -- for at least one turn so a fast refresh is still visible.
-local SPIN_MIN_MS = 800
 
 local function refreshByHand(cx)
-	if spinning ~= nil and not lost(spinning) then return end
+	if ST.spinning ~= nil and not lost(ST.spinning) then return end
 	local mark = tern.now()
-	spinning = mark
+	ST.spinning = mark
 	local started = tern.now()
-	-- An explicit refresh also re-checks pull requests immediately.
-	for _, entry in cache do entry.prAt = nil end
-	if linearDefault == false then linearDefault = nil end
+	-- An explicit refresh also re-checks pull requests and git links immediately.
+	for _, entry in cache do entry.prAt = nil; entry.linksAt = nil end
+	if ST.linearDefault == false then ST.linearDefault = nil end
 	update.check(redraw, true)
 	refresh(cx, function(doneCx)
 		local function stop(stopCx)
-			if spinning == mark then spinning = nil end
+			if ST.spinning == mark then ST.spinning = nil end
 			if stopCx then redraw(stopCx) end
 		end
-		local left = started + SPIN_MIN_MS - tern.now()
+		local left = started + CFG.SPIN_MIN_MS - tern.now()
 		if left > 0 then budget.later("refresh spinner", left, stop) else stop(doneCx) end
 	end)
 end
 
 -- Tern panes belong to one tab, so the window's one Projects panel follows you:
 -- whenever another tab is shown, it moves there, full height on the left.
-local DEFAULT_SHARE = 0.3
 -- The width you leave it at travels with it (a share of the tab).
-local share = tonumber(tern.kv.get("panel-share")) or DEFAULT_SHARE
+local share = tonumber(tern.kv.get("panel-share")) or CFG.DEFAULT_SHARE
 -- Whether you want the panel shown; it reopens after vanishing with its tab.
-local wantPanel = tern.kv.get("panel-open") == true
 -- The tab the panel was last placed in, to tell a closed panel from a closed tab.
-local panelTab = nil
 
 local function firstLeaf(tree, skip)
 	if not tree then return nil end
@@ -1098,7 +1170,7 @@ local function pin(cx, tab)
 	if not layout then return end
 	local from = cx.session:tab_of(pane)
 	if from == tab and firstLeaf(layout.root) == pane then
-		panelTab = tab
+		ST.panelTab = tab
 		return
 	end
 	local target = firstLeaf(layout.root, pane)
@@ -1119,7 +1191,7 @@ local function pin(cx, tab)
 	end
 	cx.layout:move(pane, target, "left", { focus = false })
 	sizeTo(cx, tab, pane, share)
-	panelTab = tab
+	ST.panelTab = tab
 end
 
 local function shownTab(cx)
@@ -1129,18 +1201,16 @@ end
 
 -- Settings (settings.luau) and the New worktree page (host.luau) open in tabs
 -- of their own, which the panel leaves alone: each gets the whole tab.
-local SETTINGS_BLOCK = "overseer.settings"
-local PAGE_BLOCK = "overseer.new-worktree"
 local function settingsPane(cx)
 	for _, pane in cx.session:panes() do
-		if pane.block == SETTINGS_BLOCK then return pane end
+		if pane.block == CFG.SETTINGS_BLOCK then return pane end
 	end
 	return nil
 end
 
 local function pageTab(cx, tab)
-	for _, pane in cx.session:panes() do
-		if pane.tab == tab and (pane.block == SETTINGS_BLOCK or pane.block == PAGE_BLOCK) then return true end
+	for _, pane in snapshot(cx).panes do
+		if pane.tab == tab and (pane.block == CFG.SETTINGS_BLOCK or pane.block == CFG.PAGE_BLOCK) then return true end
 	end
 	return false
 end
@@ -1149,7 +1219,6 @@ end
 -- carry one, so it goes through the Projects panel; with the panel hidden, it
 -- is a plain toast and `hint` takes the button's place in `sub`. `button` is
 -- { label, action, hint? }; its click arrives as an ordinary canvas action.
-local noticeCount = 0
 local function notify(cx, level, text, sub, button)
 	local pane = slot(cx)
 	local shown = pane ~= nil and cx.session:tab_of(pane) == shownTab(cx)
@@ -1158,9 +1227,9 @@ local function notify(cx, level, text, sub, button)
 		cx:toast(level, text, if hint then (if sub then sub .. ". " .. hint else hint) else sub)
 		return
 	end
-	noticeCount += 1
+	ST.noticeCount += 1
 	notice = {
-		n = noticeCount, at = os.time(), text = text, sub = sub, tone = level,
+		n = ST.noticeCount, at = os.time(), text = text, sub = sub, tone = level,
 		action = button.action, label = button.label,
 	}
 	redraw(cx)
@@ -1184,7 +1253,7 @@ local function markSeen(cx)
 end
 
 local function setWantPanel(want)
-	wantPanel = want
+	ST.wantPanel = want
 	tern.kv.set("panel-open", want)
 end
 
@@ -1196,8 +1265,8 @@ local function openPanel(cx, tab)
 		view = view.render(data), how = "beside", focus = false,
 	})
 	if not pane then report(cx, err or "Could not open the Projects panel"); return nil end
-	slotPane = pane
-	rendered[pane] = tern.json.encode(data)
+	ST.slotPane = pane
+	ST.rendered[pane] = tern.json.encode(data)
 	if tab then pin(cx, tab) end
 	return pane
 end
@@ -1211,16 +1280,16 @@ local function follow(cx, tab)
 	if pageTab(cx, tab) then return end
 	local pane = slot(cx)
 	if not pane then
-		if not wantPanel then return end
+		if not ST.wantPanel then return end
 		-- Gone while its tab remains: you closed it. Gone with its tab (a closed
 		-- session or tab): bring it back here.
 		local tabStillOpen = false
 		for _, info in cx.session:tabs() do
-			if info.id == panelTab then tabStillOpen = true end
+			if info.id == ST.panelTab then tabStillOpen = true end
 		end
 		if tabStillOpen then
 			setWantPanel(false)
-			panelTab = nil
+			ST.panelTab = nil
 			return
 		end
 		openPanel(cx, tab)
@@ -1234,7 +1303,7 @@ local function follow(cx, tab)
 		return
 	end
 	-- A panel already open (for example, from before an update) is one you want.
-	if not wantPanel then setWantPanel(true) end
+	if not ST.wantPanel then setWantPanel(true) end
 	pin(cx, tab)
 end
 
@@ -1262,8 +1331,8 @@ local function togglePanel(cx)
 	if pane and cx.session:focused() == pane then
 		setWantPanel(false)
 		cx.layout:close(pane)
-		rendered[pane] = nil
-		slotPane, panelTab = nil, nil
+		ST.rendered[pane] = nil
+		ST.slotPane, ST.panelTab = nil, nil
 		return
 	end
 	navigator(cx)
@@ -1301,11 +1370,7 @@ end
 
 -- A session gets at most one message a minute; what comes sooner waits in its
 -- queue and goes out together. Messages you send from Projects skip the wait.
-local RAILS_RATE_S = 60
-local RAILS_QUEUE_MAX = 8
-local RAILS_ATTEMPTS = 3
 -- A finished turn is relayed once its pull request is known, if that's within this long.
-local RAILS_PR_WAIT_S = 15 * 60
 
 local function oneLine(text, limit)
 	local flat = string.gsub(string.gsub(text or "", "%s+", " "), "^ ", "")
@@ -1352,7 +1417,7 @@ local function flushRails(cx)
 	local changed, delivered = false, false
 	-- Rate-limit marks only matter for RAILS_RATE_S; panes come and go.
 	for pane, at in rails.sentAt do
-		if type(at) ~= "number" or os.time() - at >= RAILS_RATE_S then rails.sentAt[pane], changed = nil, true end
+		if type(at) ~= "number" or os.time() - at >= CFG.RAILS_RATE_S then rails.sentAt[pane], changed = nil, true end
 	end
 	if next(rails.queue) == nil then
 		if changed then tern.kv.set("rails", rails) end
@@ -1369,7 +1434,7 @@ local function flushRails(cx)
 		elseif project and cache[project.id].coordination == false then
 			-- Coordination was turned off: what was waiting goes too.
 			rails.queue[path], changed = nil, true
-		elseif pane and (now or os.time() - (rails.sentAt[paneKey(pane)] or 0) >= RAILS_RATE_S) then
+		elseif pane and (now or os.time() - (rails.sentAt[paneKey(pane)] or 0) >= CFG.RAILS_RATE_S) then
 			rails.queue[path], changed = nil, true
 			rails.sentAt[paneKey(pane)] = os.time()
 			local texts, attempts = {}, 0
@@ -1386,8 +1451,8 @@ local function flushRails(cx)
 					detail = tostring(#texts) .. " message" .. (if #texts == 1 then "" else "s") })
 			else
 				oplog.write("warn", { op = "relay", event = "failed", path = path,
-					detail = tostring(err) .. (if attempts + 1 < RAILS_ATTEMPTS then "; will retry" else "; gave up") })
-				if attempts + 1 < RAILS_ATTEMPTS then
+					detail = tostring(err) .. (if attempts + 1 < CFG.RAILS_ATTEMPTS then "; will retry" else "; gave up") })
+				if attempts + 1 < CFG.RAILS_ATTEMPTS then
 					for _, item in queue do item.attempts = attempts + 1 end
 					rails.queue[path] = queue
 				end
@@ -1407,7 +1472,7 @@ local function tell(cx, path, text, now)
 	local rails = railsState()
 	local queue = rails.queue[path] or {}
 	table.insert(queue, { text = text, at = os.time(), now = now or nil })
-	while #queue > RAILS_QUEUE_MAX do table.remove(queue, 1) end
+	while #queue > CFG.RAILS_QUEUE_MAX do table.remove(queue, 1) end
 	rails.queue[path] = queue
 	tern.kv.set("rails", rails)
 	flushRails(cx)
@@ -1467,7 +1532,7 @@ local function noticeFinished(cx, project, entry)
 		if told and told.finishedAt then
 			local owner = ownerTree(entry, worktree)
 			local key = pr and tostring(pr.number) .. "@" .. (worktree.head or "")
-			if not owner or os.time() - told.finishedAt > RAILS_PR_WAIT_S then
+			if not owner or os.time() - told.finishedAt > CFG.RAILS_PR_WAIT_S then
 				told.finishedAt, changed = nil, true
 			elseif pr and told.pr ~= key then
 				told.pr, told.finishedAt, changed = key, nil, true
@@ -1672,7 +1737,6 @@ end
 -- JSON file per message in <repository git dir>/overseer/outbox/, delivered
 -- to the recipient worktree's overseer session and then removed. Only for
 -- repositories with coordination on; until it's on, files stay put.
-local MAIL_MAX_BYTES = 16384
 
 local function deliverMail(cx)
 	for _, project in projects() do
@@ -1683,7 +1747,7 @@ local function deliverMail(cx)
 			for _, name in (if listed then names else {}) do
 				if string.sub(name, -5) == ".json" then
 					local file = dir .. "/" .. name
-					local read, text = pcall(tern.fs.read, file, MAIL_MAX_BYTES)
+					local read, text = pcall(tern.fs.read, file, CFG.MAIL_MAX_BYTES)
 					local decoded, mail = false, nil
 					if read then decoded, mail = pcall(tern.json.decode, text) end
 					local valid = decoded and type(mail) == "table" and type(mail.to) == "string"
@@ -1867,14 +1931,13 @@ local function requestProjectRemoval(cx, id)
 end
 
 -- Projects removed this run, for the Undo on their toast: id -> { project, index }.
-local removedProjects = {}
 
 local function removeProject(cx, request)
 	confirmation = nil
 	local kept = {}
 	for index, project in projects() do
 		if project.id == request.project then
-			removedProjects[project.id] = { project = project, index = index }
+			ST.removedProjects[project.id] = { project = project, index = index }
 		else
 			table.insert(kept, project)
 		end
@@ -1888,8 +1951,8 @@ end
 
 -- Undo on the Project removed toast: puts the project back where it was.
 local function restoreProject(cx, id)
-	local removed = removedProjects[id]
-	removedProjects[id] = nil
+	local removed = ST.removedProjects[id]
+	ST.removedProjects[id] = nil
 	if not removed or projectById(id) then return end
 	local all = projects()
 	table.insert(all, math.min(removed.index, #all + 1), removed.project)
@@ -2039,14 +2102,14 @@ local function beginRemoval(cx, request)
 		if confirmation == request then confirmation = nil end
 		report(cx, "Project is no longer registered."); redraw(cx); return
 	end
-	removalChecks[request.path] = request
+	ST.removalChecks[request.path] = request
 	redraw(cx)
 	local function current(nextCx)
 		-- Cancelling or reloading while a check runs never starts a deletion.
-		return nextCx ~= nil and removalChecks[request.path] == request
+		return nextCx ~= nil and ST.removalChecks[request.path] == request
 	end
 	local function failed(freshCx, text)
-		removalChecks[request.path] = nil
+		ST.removalChecks[request.path] = nil
 		if confirmation == request then confirmation = nil end
 		report(freshCx, text, "Worktree deletion failed")
 		refresh(freshCx)
@@ -2089,7 +2152,7 @@ local function beginRemoval(cx, request)
 		if deleteBranch then table.insert(detail, "deletes branch if merged") end
 		oplog.write("info", { op = "remove", event = "started", project = project.name, branch = worktree.branch,
 			path = worktree.path, detail = if #detail > 0 then table.concat(detail, ", ") else nil })
-		removalChecks[request.path] = nil
+		ST.removalChecks[request.path] = nil
 		if confirmation == request then confirmation = nil end
 		nextCx:toast("info", "Deleting worktree", notificationLabel(request.label))
 		redraw(nextCx)
@@ -2103,7 +2166,7 @@ local function beginRemoval(cx, request)
 			if not changes then failed(changesCx, changesError); return end
 			-- Clean: the helper still refuses if that changes before it runs.
 			if changes.total == 0 then launch(changesCx, worktree, false); return end
-			removalChecks[request.path] = nil
+			ST.removalChecks[request.path] = nil
 			-- A sub-worktree deleted along with its parent never loses work: keep it.
 			if request.keepIfDirty then
 				changesCx:toast("info", "Kept sub-worktree", notificationLabel(request.label) .. " has uncommitted changes")
@@ -2128,7 +2191,7 @@ local function deleteFamily(cx, request, all)
 		for _, child in request.children do
 			separately("delete " .. child.label, function(nextCx)
 				local childProject, worktree = findWorktree(child.path)
-				if not childProject or removing(child.path) or removalChecks[child.path] then return end
+				if not childProject or removing(child.path) or ST.removalChecks[child.path] then return end
 				beginRemoval(nextCx, {
 					id = token(), kind = "delete", path = child.path, label = worktree.branch or child.label,
 					project = childProject.id, worktree = table.clone(worktree), force = false, keepIfDirty = true,
@@ -2136,7 +2199,7 @@ local function deleteFamily(cx, request, all)
 			end)
 		end
 	end
-	if removalChecks[request.path] then return end
+	if ST.removalChecks[request.path] then return end
 	beginRemoval(cx, {
 		id = token(), kind = "delete", path = request.path, label = request.label,
 		project = project.id, worktree = table.clone(parent), force = false,
@@ -2232,7 +2295,7 @@ local function requestWorktreeAction(cx, kind, path)
 	if worktree.is_main or path == project.path then
 		report(cx, "The primary checkout cannot be deleted."); return
 	end
-	if removalChecks[path] then return end
+	if ST.removalChecks[path] then return end
 	-- A parent asks whether its sub-worktrees go too.
 	local entry = cache[project.id]
 	local ownerOf = owners(entry)
@@ -2259,15 +2322,14 @@ end
 -- The New worktree page (host.luau) in a tab of its own. One at a time: a new
 -- one replaces any other. Closing it goes back to the tab it was opened from
 -- (in memory: after a reload, Tern picks the tab).
-local pageReturn = {}
 local function openNewWorktree(cx, project, parent)
 	if not requireLocal(cx) then return end
 	if parent and removing(parent.path) then report(cx, "This worktree is being deleted."); return end
 	local from = shownTab(cx)
 	for _, pane in cx.session:panes() do
-		if pane.block == PAGE_BLOCK then
-			if pane.tab == from then from = pageReturn[pane.pane] end
-			pageReturn[pane.pane] = nil
+		if pane.block == CFG.PAGE_BLOCK then
+			if pane.tab == from then from = ST.pageReturn[pane.pane] end
+			ST.pageReturn[pane.pane] = nil
 			cx.layout:close(pane.pane)
 		end
 	end
@@ -2276,15 +2338,15 @@ local function openNewWorktree(cx, project, parent)
 		local names = records("worktree-names")[project.id]
 		args = { project.id, parent.path, parent.branch, names and names[parent.path] or parent.branch }
 	end
-	local pane = cx:new_block(PAGE_BLOCK, args, "tab")
+	local pane = cx:new_block(CFG.PAGE_BLOCK, args, "tab")
 	if not pane then report(cx, "Reload the Overseer plugin.", "Couldn't open New worktree"); return end
-	pageReturn[pane] = from
+	ST.pageReturn[pane] = from
 end
 
 local function closePage(cx, pane)
 	local tab = cx.session:tab_of(pane)
-	local back = pageReturn[pane]
-	pageReturn[pane] = nil
+	local back = ST.pageReturn[pane]
+	ST.pageReturn[pane] = nil
 	if tab == shownTab(cx) then
 		-- Back where you were; after a reload or restart, to another tab.
 		if not back or back == tab or not cx.session:layout(back) then
@@ -2294,7 +2356,7 @@ local function closePage(cx, pane)
 			end
 		end
 		local layout = back and cx.session:layout(back)
-		local target = layout and firstLeaf(layout.root, slotPane)
+		local target = layout and firstLeaf(layout.root, ST.slotPane)
 		if target then cx.layout:focus(target) end
 	end
 	cx.layout:close(pane)
@@ -2322,7 +2384,6 @@ local function pickerStart()
 	return home
 end
 
-local picking = false
 -- Defined below; addPicked reopens the picker after a non-repository choice.
 local pickProject
 
@@ -2362,11 +2423,11 @@ end
 -- Opens macOS's folder picker; choosing a Git repository adds it right away.
 function pickProject(cx)
 	if not requireLocal(cx) then return end
-	if picking then
+	if ST.picking then
 		cx:toast("info", "Folder picker already open", "Choose a folder or cancel it.")
 		return
 	end
-	picking = true
+	ST.picking = true
 	local argv = { "/usr/bin/osascript" }
 	for _, line in CHOOSE_FOLDER do
 		table.insert(argv, "-e")
@@ -2375,7 +2436,7 @@ function pickProject(cx)
 	table.insert(argv, pickerStart())
 	-- The picker waits for the user; give up after 30 minutes untouched.
 	wt.spawn(argv, { timeout_ms = 30 * 60 * 1000 }, function(result, nextCx, startErr)
-		picking = false
+		ST.picking = false
 		if not nextCx then return end
 		if not result then report(nextCx, "Couldn't open the folder picker: " .. startErr, "Folder picker failed"); return end
 		if result.status ~= 0 then
@@ -2537,7 +2598,7 @@ tern.route.link(function(link, cx)
 	local act, query = string.match(link.url, "^tern%-overseer:(%a+)%??(.*)$")
 	if not act then return nil end
 	local info = cx.session:pane(link.pane)
-	if info and info.block == PAGE_BLOCK and (act == "create" or act == "close") then
+	if info and info.block == CFG.PAGE_BLOCK and (act == "create" or act == "close") then
 		local fields = decodeQuery(query)
 		userAction("page " .. act, function(nextCx)
 			if not nextCx.session:pane(link.pane) then return end
@@ -2552,8 +2613,8 @@ end)
 -- pane while its program keeps running in the session daemon. Report failure
 -- only once the helper process is confirmed gone without writing a receipt.
 local function helperFailed(id, job)
-	if dead[id] then return true end
-	if probing[id] then return false end
+	if ST.dead[id] then return true end
+	if ST.probing[id] then return false end
 	local pidFile = job.receipt .. ".pid"
 	if not tern.fs.exists(pidFile) then
 		-- Allow the login shell time to start the helper before it writes its PID.
@@ -2561,10 +2622,10 @@ local function helperFailed(id, job)
 	end
 	local pid = tonumber(tern.fs.read(pidFile))
 	if not pid then return true end
-	probing[id] = true
+	ST.probing[id] = true
 	wt.spawn({ "/bin/kill", "-0", tostring(pid) }, { timeout_ms = 5000 }, function(result)
-		probing[id] = nil
-		if result and result.status ~= 0 then dead[id] = true end
+		ST.probing[id] = nil
+		if result and result.status ~= 0 then ST.dead[id] = true end
 	end)
 	return false
 end
@@ -2657,9 +2718,9 @@ local function checkJobs(cx)
 	for id in finished do jobs[id] = nil end
 	tern.kv.set("jobs", jobs)
 	for id, done in finished do
-		probing[id], dead[id] = nil, nil
-		local watcher = watchers[id]
-		watchers[id] = nil
+		ST.probing[id], ST.dead[id] = nil, nil
+		local watcher = ST.watchers[id]
+		ST.watchers[id] = nil
 		if watcher then watcher.child:kill() end
 		for _, file in { done.job.receipt, done.job.receipt .. ".pid" } do
 			if tern.fs.exists(file) then tern.fs.remove(file) end
@@ -2685,11 +2746,11 @@ done
 ]]
 
 watchJob = function(id, job)
-	if watchers[id] or type(job.receipt) ~= "string" then return end
+	if ST.watchers[id] or type(job.receipt) ~= "string" then return end
 	local watcher = {}
 	local ok, child = pcall(tern.process.spawn, { "/bin/sh", "-c", WATCH_SCRIPT, job.receipt }, {
 		exit = function(result, cx)
-			if watchers[id] == watcher then watchers[id] = nil end
+			if ST.watchers[id] == watcher then ST.watchers[id] = nil end
 			-- Killed (the job finished elsewhere) or gave up: the tick still checks.
 			if result.status ~= 0 or not cx or not localHost(cx) then return end
 			userAction("job check", checkJobs, cx)
@@ -2700,7 +2761,7 @@ watchJob = function(id, job)
 		return
 	end
 	watcher.child = child
-	watchers[id] = watcher
+	ST.watchers[id] = watcher
 end
 
 -- Creations' progress, read from their setup tab each tick: the step they're
@@ -2709,7 +2770,6 @@ end
 -- CREATE_QUIET_S without output, long enough that a quiet install or code
 -- generation step doesn't trip it. Either tells you once. After a reload it
 -- just starts over.
-local CREATE_QUIET_S = 60
 
 local function trackCreations(cx)
 	local jobs = records("jobs")
@@ -2724,7 +2784,7 @@ local function trackCreations(cx)
 				if signature ~= state.signature then state.signature, state.changedAt = signature, os.time() end
 				local step, asking = oplog.progress(lines)
 				local quiet = os.time() - state.changedAt
-				local needsYou = asking or quiet >= CREATE_QUIET_S
+				local needsYou = asking or quiet >= CFG.CREATE_QUIET_S
 				-- The row shows elapsed time in 5 s steps: redraw when that, the step
 				-- or the flag changes, not on every tick.
 				local bucket = (os.time() - (job.started or os.time())) // 5
@@ -2752,9 +2812,8 @@ end
 
 -- The newest operation log entries, as a table over the shown tab (a glimpse:
 -- a click outside or Esc puts it away). The full file stays in ops.log.
-local LOG_SHOWN = 200
 local function showLog(cx)
-	local entries = oplog.recent(LOG_SHOWN)
+	local entries = oplog.recent(CFG.LOG_SHOWN)
 	local pane, err = cx.canvas:open({
 		title = "Overseer operation log", view = view.operationLog(entries), how = "glimpse",
 		about = "What Overseer did: worktree creations and deletions, briefs, relays and coordination, newest first. Read-only.",
@@ -2767,7 +2826,7 @@ local function openSettings(cx)
 	if not requireLocal(cx) then return end
 	local found = settingsPane(cx)
 	if found then cx.layout:focus(found.pane); return end
-	if not cx:new_block(SETTINGS_BLOCK, {}, "tab") then report(cx, "Couldn't open Overseer Settings.", "Settings") end
+	if not cx:new_block(CFG.SETTINGS_BLOCK, {}, "tab") then report(cx, "Couldn't open Overseer Settings.", "Settings") end
 end
 
 -- Commands, like clicks, only queue their work (see userAction).
@@ -2993,7 +3052,7 @@ local function canvasAction(ev, cx)
 	elseif ev.act == "confirm-all" then confirmWorktreeAction(cx, ev.value, true)
 	elseif ev.act == "cancel" then
 		if confirmation and confirmation.id == ev.value then
-			if removalChecks[confirmation.path] == confirmation then removalChecks[confirmation.path] = nil end
+			if ST.removalChecks[confirmation.path] == confirmation then ST.removalChecks[confirmation.path] = nil end
 			confirmation = nil
 			redraw(cx)
 		end
@@ -3042,9 +3101,6 @@ end)
 -- follows every 750 ms but only needs to draw for its clocks (elapsed times,
 -- "checked in"), and a draw every tick kept Overseer near Tern's budget, so
 -- a busy machine tripped it and paused every timer.
-local followQueued, followDraws = false, false
-local TICK_DRAW_MS = 5000
-local lastTickDraw = -TICK_DRAW_MS
 local function followNow(cx, drawIt)
 	local ok, err = pcall(follow, cx)
 	if not ok then tern.log.warn("Projects panel: " .. tostring(err)) end
@@ -3053,13 +3109,13 @@ local function followNow(cx, drawIt)
 	if drawIt then redraw(cx) end
 end
 local function followSoon(quiet)
-	followDraws = followDraws or not quiet
-	if followQueued then return end
-	followQueued = true
+	ST.followDraws = ST.followDraws or not quiet
+	if ST.followQueued then return end
+	ST.followQueued = true
 	budget.later("follow", 0, function(cx)
-		followQueued = false
-		local drawIt = followDraws
-		followDraws = false
+		ST.followQueued = false
+		local drawIt = ST.followDraws
+		ST.followDraws = false
 		if cx then followNow(cx, drawIt) end
 	end)
 end
@@ -3073,20 +3129,16 @@ end
 -- queued first, so an error can't stop the ticks. What can't wait for a tick
 -- (jobs finishing, the panel following you) has its own triggers (watchJob,
 -- followFrom).
-local TICK_MS = 750
 -- A gap this long between ticks, beyond the time the Mac slept, goes in the
 -- operation log when the tick runs again (`tick late`): the wake process
 -- should keep gaps to a few seconds outside timer pauses. Wall-clock seconds;
 -- the Mac's last sleep comes from `sysctl kern.sleeptime kern.waketime`, so a
 -- sleep (overnight: one every 15 minutes or so, between dark wakes) isn't
 -- reported as a stall.
-local TICK_GAP_S = 60
-local lastTickAt = os.time()
 local tick
-local settingsRev = tern.kv.get("settings-rev")
 
 local function scheduleTick()
-	budget.later("tick", TICK_MS, tick)
+	budget.later("tick", CFG.TICK_MS, tick)
 end
 
 local function reportGap(from, to, paused)
@@ -3097,7 +3149,7 @@ local function reportGap(from, to, paused)
 		local sleptAt, wokeAt = string.match(output, "{ sec = (%d+).-{ sec = (%d+)")
 		sleptAt, wokeAt = tonumber(sleptAt), tonumber(wokeAt)
 		if sleptAt and wokeAt and sleptAt >= from and wokeAt <= to and wokeAt > sleptAt then slept = wokeAt - sleptAt end
-		if to - from - slept < TICK_GAP_S then return end
+		if to - from - slept < CFG.TICK_GAP_S then return end
 		local notes = {}
 		if slept > 0 then table.insert(notes, string.format("the Mac slept %d s of it", slept)) end
 		if paused then table.insert(notes, "Tern paused the timer hook in between") end
@@ -3109,20 +3161,24 @@ end
 tick = function(cx)
 	scheduleTick()
 	local now = os.time()
-	local from = lastTickAt
-	lastTickAt = now
-	if now - from >= TICK_GAP_S then
+	local nowMs = tern.now()
+	local from = ST.lastTickAt
+	ST.lastTickAt = now
+	if now - from >= CFG.TICK_GAP_S then
 		-- A pause that ended within the gap explains up to 5 minutes of it.
-		reportGap(from, now, tern.now() - (pausedUntil.timer or -math.huge) < (now - from) * 1000)
+		reportGap(from, now, nowMs - (ST.pausedUntil.timer or -math.huge) < (now - from) * 1000)
 	end
-	separately("awake", awake.syncWindow)
+	if nowMs - ST.lastAwakeSync >= CFG.AWAKE_SYNC_MS then
+		ST.lastAwakeSync = nowMs
+		separately("awake", awake.syncWindow)
+	end
 	if not cx or not localHost(cx) then return end
 	watchListings()
 	-- Settings changed (settings.luau bumps the rev): read Git config and the
 	-- listings again, and draw.
 	local rev = tern.kv.get("settings-rev")
-	if rev ~= settingsRev then
-		settingsRev = rev
+	if rev ~= ST.settingsRev then
+		ST.settingsRev = rev
 		separately("settings changed", function(nextCx)
 			refresh(nextCx)
 			redraw(nextCx)
@@ -3137,11 +3193,14 @@ tick = function(cx)
 			notify(nextCx, "info", "Overseer updated", "Now on " .. updated)
 		end)
 	end
-	separately("job check", checkJobs)
-	separately("creation progress", trackCreations)
+	local hasJobs = next(records("jobs")) ~= nil or next(progress) ~= nil
+	if hasJobs then
+		separately("job check", checkJobs)
+		separately("creation progress", trackCreations)
+	end
 	-- In case an agent_state event was missed (see listAgents).
-	if tern.now() - agentsListedAt >= AGENT_RECONCILE_MS then
-		agentsListedAt = tern.now()
+	if nowMs - ST.agentsListedAt >= CFG.AGENT_RECONCILE_MS then
+		ST.agentsListedAt = nowMs
 		separately("agents", function(nextCx)
 			listAgents(nextCx, nextCx.session:panes())
 			redraw(nextCx)
@@ -3154,16 +3213,24 @@ tick = function(cx)
 	-- A hidden panel still refreshes, more slowly: the rails relay from what it
 	-- knows. A slow listing (`wt list` reads every worktree's status: seconds of
 	-- CPU in a large repository) spaces refreshes further apart.
-	local interval = math.max(if #cx.canvas:list() > 0 then 15000 else 60000, listingCost())
-	if tern.now() - lastRefresh >= interval then
-		lastRefresh = tern.now()
+	local interval = math.max(if ST.slotPane ~= nil then CFG.REFRESH_OPEN_MS else CFG.REFRESH_HIDDEN_MS, listingCost())
+	if nowMs - ST.lastRefresh >= interval then
+		ST.lastRefresh = nowMs
 		separately("refresh", refresh)
 	end
-	separately("mail", deliverMail)
-	separately("rails", flushRails)
-	-- Events draw at once; the tick only for its clocks, every few seconds.
-	local clocks = tern.now() - lastTickDraw >= TICK_DRAW_MS
-	if clocks then lastTickDraw = tern.now() end
+	local hasCoordination = false
+	for _, entry in cache do
+		if entry.coordination == true then hasCoordination = true; break end
+	end
+	if hasCoordination then
+		separately("mail", deliverMail)
+		separately("rails", flushRails)
+	end
+	-- Events draw at once; the tick only draws for live clocks (creating jobs,
+	-- toast expiry, or coordination check-in timers), never when completely idle.
+	local hasClocks = hasJobs or notice ~= nil or hasCoordination
+	local clocks = hasClocks and (nowMs - ST.lastTickDraw >= CFG.TICK_DRAW_MS)
+	if clocks then ST.lastTickDraw = nowMs end
 	followSoon(not clocks)
 end
 
@@ -3176,20 +3243,18 @@ end
 -- A process printing a line every WAKE_S wakes it; its callback does nothing,
 -- so it can't trip the process hook. It ends itself after WAKE_LINES lines and
 -- is started again, so a copy a failed reload left behind doesn't run on.
-local WAKE_S, WAKE_LINES = 5, 720
 local wake = nil
-local unloading = false
 
 local function startWake()
 	local started = tern.now()
-	local script = string.format('i=0; while [ "$i" -lt %d ]; do sleep %d; echo; i=$((i + 1)); done', WAKE_LINES, WAKE_S)
+	local script = string.format('i=0; while [ "$i" -lt %d ]; do sleep %d; echo; i=$((i + 1)); done', CFG.WAKE_LINES, CFG.WAKE_S)
 	local ok, child = pcall(tern.process.spawn, { "/bin/sh", "-c", script }, {
 		stdout = function() end,
 		exit = function(result)
 			wake = nil
-			if unloading then return end
+			if ST.unloading then return end
 			-- One that dies at once would only die again.
-			if tern.now() - started < WAKE_S * 1000 then
+			if tern.now() - started < CFG.WAKE_S * 1000 then
 				tern.log.warn("Overseer: the wake process stopped (status " .. tostring(result.status) .. ")")
 				return
 			end
@@ -3202,9 +3267,9 @@ end
 -- The wake process and the job watchers end with this VM; the next load
 -- starts new ones.
 tern.on("unload", function()
-	unloading = true
+	ST.unloading = true
 	if wake then wake:kill() end
-	for _, watcher in watchers do watcher.child:kill() end
+	for _, watcher in ST.watchers do watcher.child:kill() end
 	awake.stop()
 end)
 
@@ -3222,7 +3287,7 @@ end
 -- rails record and relay the change, and an agent appearing or leaving can
 -- change a worktree's overseer session.
 tern.on("agent_state", function(ev, _cx)
-	agentStates[ev.pane] = ev.new
+	ST.agentStates[ev.pane] = ev.new
 	if ev.new == "working" or ev.new == "waiting_input" then
 		separately("agent state", function() setFinished(ev.pane, nil) end)
 		separately("rails agent", function(cx)
@@ -3256,7 +3321,7 @@ end)
 -- process results wait for the pause, so catching up is one follow and draw.
 tern.on("budget", function(ev, _cx)
 	tern.log.warn(budget.describe(ev))
-	pausedUntil[ev.hook] = if ev.state == "paused" then tern.now() + (ev.paused_ms or 0) + 1000 else tern.now()
+	ST.pausedUntil[ev.hook] = if ev.state == "paused" then tern.now() + (ev.paused_ms or 0) + 1000 else tern.now()
 	if ev.state == "resumed" then followSoon() end
 end)
 -- Timers are restarted on reload; window_start intentionally is not.
