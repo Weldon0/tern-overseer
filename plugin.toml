@@ -1,0 +1,19 @@
+schema = 1
+id = "overseer"
+name = "Overseer"
+version = "2.11.0"
+description = "Agent manager for parallel work: projects, Worktrunk worktrees, and a Tern session per worktree."
+icon = "branch"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles.css", "icons.css"]
+
+[[blocks]]
+id = "new-worktree"
+title = "New worktree"
+palette = false
+
+[[blocks]]
+id = "settings"
+title = "Overseer Settings"
+palette = false
