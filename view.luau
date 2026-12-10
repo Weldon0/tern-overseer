@@ -764,35 +764,6 @@ function View.render(model)
 			button("add", "Add your first project", "add", { variant = "primary", icon = "folder-plus" }),
 		}))
 	end
-	-- "运行中" section at top: any worktree with an open session or active agent (expanded by default).
-	local runningItems = {}
-	for _, project in ipairs(model.projects) do
-		for _, worktree in ipairs(project.worktrees or {}) do
-			if worktree.session or worktree.agent or worktree.creating or (worktree.tabs and #worktree.tabs > 0) then
-				table.insert(runningItems, { worktree = worktree, projectName = project.name })
-			end
-		end
-	end
-	if #runningItems > 0 then
-		local rKey = "group:运行中"
-		local rCollapsed = model.collapsed and model.collapsed[rKey]
-		table.insert(children, ui.node("row", {
-			key = "gh_running", role = "overseer.groupHeaderRunning",
-			actions = { click = "collapse=" .. rKey },
-		}, {
-			ui.node("icon", { key = "chev", name = if rCollapsed then "chev-r" else "chev" }),
-			text("label", "运行中", "overseer.groupLabelRunning"),
-			badge("count", tostring(#runningItems), "success", tostring(#runningItems) .. " active"),
-		}))
-		if not rCollapsed then
-			local runNodes = {}
-			for _, item in ipairs(runningItems) do
-				table.insert(runNodes, worktreeNode(item.worktree, model.activePath, item.projectName))
-			end
-			table.insert(children, ui.node("col", { key = "running", role = "overseer.runningList" }, runNodes))
-		end
-	end
-
 	local function groupOf(project)
 		if type(project.group) == "string" and project.group ~= "" then
 			return project.group
