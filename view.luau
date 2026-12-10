@@ -274,6 +274,7 @@ end
 
 local AGENT_BRAND = {
 	agy = { label = "agy", icon = "provider-google-antigravity" },
+	agent = { label = "agy", icon = "provider-google-antigravity" },
 	claude = { label = "Claude", icon = "provider-anthropic" },
 	codex = { label = "Codex", icon = "provider-openai" },
 	omp = { label = "omp", icon = "app-omp" },
@@ -293,7 +294,7 @@ local function appendTabs(children, tabs)
 		local isWorking = tab.agent == "working" or (not agent and tab.busy)
 		local tabChildren = {}
 		if isWorking then
-			local pxKind = if progKey == "agy" then "agy"
+			local pxKind = if progKey == "agy" or progKey == "agent" then "agy"
 				elseif progKey == "codex" then "codex"
 				elseif progKey == "claude" then "claude"
 				elseif progKey == "gemini" then "gemini"

@@ -367,9 +367,30 @@ local function tabRows(cx, activity)
 		if (not title or title == "") and chosen then
 			title = chosen.running and chosen.running.line or chosen.program
 		end
-		local prog = chosen and chosen.program or nil
-		if (not prog or prog == "") and chosen and chosen.running and chosen.running.line then
-			prog = string.match(chosen.running.line, "([^/%s]+)")
+		local line = chosen and chosen.running and chosen.running.line or nil
+		local prog = line and string.match(line, "%-%-typed=([%w%-]+)") or nil
+		if not prog and line then
+			for segment in string.gmatch(line, "[^;&|]+") do
+				for word in string.gmatch(segment, "%S+") do
+					if not string.find(word, "=", 1, true) then
+						local base = string.match(word, "([^/]+)$")
+						if base and AGENTS[string.lower(base)] then prog = base; break end
+						break
+					end
+				end
+				if prog then break end
+			end
+		end
+		if not prog then
+			local raw = chosen and chosen.program or nil
+			if raw and raw ~= "" then
+				raw = string.match(raw, "([^/]+)$") or raw
+				if string.match(raw, "^%d+%.%d+%.%d+") then raw = "claude" end
+				prog = raw
+			end
+		end
+		if (not prog or prog == "zsh" or prog == "bash" or prog == "fish" or prog == "sh" or prog == "tern") and chosen and chosen.kind == "agent" then
+			prog = "agent"
 		end
 		local key = tostring(tab.session)
 		rows[key] = rows[key] or {}
