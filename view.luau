@@ -292,21 +292,6 @@ local function appendTabs(children, tabs)
 		local brand = progKey and AGENT_BRAND[progKey] or nil
 		local isWorking = tab.agent == "working" or (not agent and tab.busy)
 		local tabChildren = {}
-		if isWorking then
-			local pxKind = if progKey == "agy" then "agy"
-				elseif progKey == "codex" then "codex"
-				elseif progKey == "claude" then "claude"
-				elseif progKey == "gemini" then "gemini"
-				else "default"
-			table.insert(tabChildren, ui.el("div", {
-				key = "pixel", role = "overseer.pixel-" .. pxKind,
-				title = (brand and brand.label or "Agent") .. " working",
-			}))
-		elseif brand and brand.icon then
-			table.insert(tabChildren, ui.node("icon", { key = "brandIcon", name = brand.icon }))
-		else
-			table.insert(tabChildren, dot("dot", if agent then agent.tabRole elseif tab.busy then "overseer.dotTabBusy" else "overseer.dotTab"))
-		end
 		table.insert(tabChildren, text("name", shortTabName(tab.name), "overseer.tabName", { grow = 1 }))
 		-- The dot's colour says working or waiting; a finished turn gets a badge.
 		-- State labels keep their width (`basis = "content"`): a long name truncates instead.
@@ -322,6 +307,22 @@ local function appendTabs(children, tabs)
 		end
 		if not tab.pane then
 			table.insert(tabChildren, ui.node("text", { key = "unavailable", basis = "content", spans = { ui.span("No pane", "muted") } }))
+		end
+		-- Put the larger animated pixel mascot (working) or static brand icon (idle) on the right.
+		if isWorking then
+			local pxKind = if progKey == "agy" then "agy"
+				elseif progKey == "codex" then "codex"
+				elseif progKey == "claude" then "claude"
+				elseif progKey == "gemini" then "gemini"
+				else "default"
+			table.insert(tabChildren, ui.el("div", {
+				key = "pixel", role = "overseer.pixel-" .. pxKind,
+				title = (brand and brand.label or "Agent") .. " working",
+			}))
+		elseif brand and brand.icon then
+			table.insert(tabChildren, ui.node("icon", { key = "brandIcon", name = brand.icon, role = "overseer.tabBrandIcon" }))
+		else
+			table.insert(tabChildren, dot("dot", if agent then agent.tabRole elseif tab.busy then "overseer.dotTabBusy" else "overseer.dotTab"))
 		end
 		table.insert(children, ui.node("row", {
 			key = "tab" .. string.format("%d", tab.id), role = "overseer.tabRow",
